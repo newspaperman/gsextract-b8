@@ -6,8 +6,13 @@ from .pcaplib import Writer
 from datetime import datetime
 from scapy.layers.all import IP, TCP, Ether, ICMP
 from scapy.all import send, sendp, sendpfast
+import click
+import os
+import sys
 import time
 import socket
+
+TS_PACKET_SIZE = 188
 defrag_dict = {}
 
 counters = {
@@ -26,6 +31,43 @@ counters = {
 
 sync_dict = {}
 
+def looks_like_mpeg_ts(data):
+    """Return true when the input has MPEG-TS sync bytes at 188-byte intervals."""
+    return len(data) >= TS_PACKET_SIZE * 3 and all(
+        data[offset] == 0x47 for offset in range(0, TS_PACKET_SIZE * 3, TS_PACKET_SIZE)
+    )
+
+def extract_mpeg_ts_payload(data):
+    """Reassemble the PID payload most likely to contain BBFrames."""
+    pid_payloads = {}
+    for offset in range(0, len(data) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
+        packet = data[offset:offset + TS_PACKET_SIZE]
+        if packet[0] != 0x47:
+            continue
+
+        pid = ((packet[1] & 0x1f) << 8) | packet[2]
+        adaptation_control = (packet[3] >> 4) & 0x03
+        if adaptation_control in (0, 2):
+            continue
+
+        payload_offset = 4
+        if adaptation_control == 3:
+            payload_offset += 1 + packet[4]
+        if payload_offset >= TS_PACKET_SIZE:
+            continue
+        pid_payloads.setdefault(pid, bytearray()).extend(packet[payload_offset:])
+
+    if not pid_payloads:
+        raise ValueError('MPEG-TS input contains no packet payloads')
+
+    pid, payload = max(
+        pid_payloads.items(),
+        key=lambda item: (item[1].count(0xb8), len(item[1]))
+    )
+    if payload.count(0xb8) == 0:
+        raise ValueError('MPEG-TS input contains no PID with BBFrame sync bytes (0xB8)')
+    return bytes(payload), pid
+
 FIN = 0x01
 SYN = 0x02
 RST = 0x04
@@ -35,11 +77,41 @@ URG = 0x20
 ECE = 0x40
 CWR = 0x80
 
-def gse_parse(file, outfile, bbsync=int(0xB8), stream=False, tcp_hijack=False, tcp_hijack_ips=None, reliable=True):
+def gse_parse(file, outfile, bbsync=int(0xB8), stream=False, tcp_hijack=False, tcp_hijack_ips=None, reliable=True, input_format='b8'):
     with open(outfile, 'wb') as pcap_file:
-        io = KaitaiStream(open(file, 'rb'))
+        if file == '-':
+            if stream:
+                raise ValueError('stdin input is not supported in stream mode')
+            input_data = sys.stdin.buffer.read()
+            input_size = len(input_data)
+            io = KaitaiStream(BytesIO(input_data))
+        else:
+            input_data = None
+            input_size = os.path.getsize(file)
+            io = None
+        if stream and input_format == 'ts':
+            raise ValueError('MPEG-TS input is not supported in stream mode')
+        if input_data is not None or input_format == 'ts' or (input_format == 'auto' and not stream):
+            if input_data is None:
+                with open(file, 'rb') as input_file:
+                    input_data = input_file.read()
+            if input_format == 'ts' or looks_like_mpeg_ts(input_data):
+                input_data, ts_pid = extract_mpeg_ts_payload(input_data)
+                print(f' MPEG-TS detected; parsing PID {ts_pid}')
+                input_format = 'b8' if input_data[:1] == bytes([bbsync]) else 'standard'
+                io = KaitaiStream(BytesIO(input_data))
+            else:
+                io = KaitaiStream(BytesIO(input_data))
+        elif io is None:
+            io = KaitaiStream(open(file, 'rb'))
         pcap_writer = Writer()
         pcap_writer.create_header(pcap_file)
+        progress = click.progressbar(
+            length=None if stream else max(input_size, 1),
+            label='Parsing',
+        )
+        progress.__enter__()
+        progress_position = 0
         bbframe_count = 1
         pkt_count = 0
         eof_count = 0
@@ -49,10 +121,22 @@ def gse_parse(file, outfile, bbsync=int(0xB8), stream=False, tcp_hijack=False, t
                 last_pos = io.pos()
                 # prints the first BBframe we find at the current IO position
                 # this throws EOF if there's no bytes left in the file
-                current_bbframe = PureBb(io, bbsync=bbsync).bbframe
+                has_bbsync = input_format == 'b8'
+                if input_format == 'auto':
+                    has_bbsync = io.read_u1() == bbsync
+                    io.seek(last_pos)
+                current_bbframe = PureBb(
+                    io,
+                    bbsync=bbsync,
+                    has_bbsync=has_bbsync,
+                ).bbframe
                 if eof_count > 0:
+                    print()
                     print("new frames found, continuing...")
                     eof_count = 0
+            except KeyboardInterrupt:
+                progress.__exit__(*sys.exc_info())
+                raise
             except EOFError:
                 if not stream:
                     # if we're reading from a static file EOFError is sufficient reason to stop
@@ -67,15 +151,19 @@ def gse_parse(file, outfile, bbsync=int(0xB8), stream=False, tcp_hijack=False, t
                 elif eof_count > 1000600:
                     # after an hour of no fresh bytes (plus a little bit more), gsextract will exit and clean up buffers
                     # this normally means something has broken in the satellite hardware side
+                    print()
                     print("No new data received for at least 1 hour. Exiting gsextract.")
                 eof_count += 1
                 io.seek(last_pos)
                 continue
-            except:
+            except Exception:
                 # we want to maximize recovery in the case of stream parsing errors so we will just keep trying
                 continue
 
             bbframe_count += 1
+            current_position = io.pos()
+            progress.update(max(current_position - progress_position, 0))
+            progress_position = current_position
             # record stats on corrupt BBframes and then move to the next frame
             if hasattr(current_bbframe, 'corrupt_data'):
                 counters['broken_bbframes'] += 1
@@ -91,6 +179,7 @@ def gse_parse(file, outfile, bbsync=int(0xB8), stream=False, tcp_hijack=False, t
                 tmp<<=1
                 tmp=current_bbframe.bbheader.matype_1.ro
                 tmp<<=2
+                print()
                 print("BBFrame", bbframe_count, " contains corrupt data, (BBSYNC, MA1, MA2:", current_bbframe.bbheader.bbsync, " ", tmp, " ", current_bbframe.bbheader.matype_2, ") attempting to recover")
             else:
                 # for valid BBFrames
@@ -105,6 +194,7 @@ def gse_parse(file, outfile, bbsync=int(0xB8), stream=False, tcp_hijack=False, t
 
                     # print some  progress stats
                     if pkt_count % 10000 == 0:
+                        print()
                         print(pkt_count, "packets parsed")
                         print(counters)
 
@@ -114,7 +204,11 @@ def gse_parse(file, outfile, bbsync=int(0xB8), stream=False, tcp_hijack=False, t
         if len(raw_packets) > 0:
             pcap_writer.write(raw_packets, pcap_file)
 
+        if not stream:
+            progress.update(max(input_size - progress_position, 0))
+        progress.__exit__(None, None, None)
         # Print some basic stats before finishing
+        print()
         print(counters)
 
 def get_gse_from_bbdata(bbdata):
@@ -206,7 +300,7 @@ def extract_ip_from_gse_data(raw_data, high_reliability=True, tcp_hijack=False, 
         try:
             raw_data = raw_data + (3*len(raw_data))*b"\x00"
             ip_packet = Ipv4Packet.from_bytes(raw_data)
-        except:
+        except Exception:
             counters['non_ip_or_corrupt_gse'] += 1
     except ValueError:
         # we can try and force a typical first two bytes of an IPV4 header to bully GSExtract into making a packet
@@ -215,14 +309,14 @@ def extract_ip_from_gse_data(raw_data, high_reliability=True, tcp_hijack=False, 
             try:
                 raw_data = b"\x45" + raw_data  + (3 * len(raw_data)) * b"\x00"
                 ip_packet = Ipv4Packet.from_bytes(raw_data)
-            except:
+            except Exception:
                 try:
                     raw_data = b"\x45\x00" + raw_data[1:] + (3 * len(raw_data)) * b"\x00"
                     ip_packet = Ipv4Packet.from_bytes(raw_data)
-                except:
+                except Exception:
                     pass
         counters['non_ip_or_corrupt_gse'] += 1
-    except:
+    except Exception:
         pass
     if ip_packet is not None:
         seconds_time = time.time()
